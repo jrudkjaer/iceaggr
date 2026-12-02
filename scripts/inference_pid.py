@@ -77,7 +77,7 @@ def main():
     parser = argparse.ArgumentParser(description="PID inference")
     parser.add_argument("--checkpoint", required=True, help="Path to best.pt")
     parser.add_argument("--output", default="predictions/pid_predictions.parquet")
-    parser.add_argument("--split", choices=["train", "val", "test"], default="val",
+    parser.add_argument("--split", choices=["train", "val", "test"], default="test",
                         help="Which dataset from build_datasets to run on")
     parser.add_argument("--geometry", default=None, help="Override the geometry CSV path")
     parser.add_argument("--batch-size", type=int, default=None)

@@ -47,7 +47,7 @@ import pyarrow.parquet as pq
 KINDS = ("genie", "muongun", "noise")
 SUBSETS = ("train", "val", "test")
 N_SENSORS = 5160                       # 86 strings x 60 DOMs
-ID_STRIDE = 10 ** 9                    # event_id = dataset * ID_STRIDE + event_no
+ID_STRIDE = 10 ** 10                   # event_id = dataset * ID_STRIDE + event_no
 PULSE_COLS = ["event_no", "dom_time", "charge", "string", "dom_number", "hlc"]
 TRUTH_COLS = ["energy", "zenith", "azimuth", "interaction_type", "L3_oscNext_bool"]
 
@@ -170,6 +170,10 @@ def scatter_file(ds, k, args, n_groups, tmp, truth_cols):
         raise ValueError(f"{tag}: truth and retro do not contain the same events")
     osc_w = retro.column("osc_weight").to_numpy()[o][p]
     cls_w = retro.column("class_weight").to_numpy()[o][p]
+    n_empty = args.empty_i3.get(ds["dataset"], 0)
+    if n_empty:
+        n_i3 = float(np.median(osc_w / cls_w))                   # number of I3 files the weights were divided by
+        cls_w = cls_w * n_i3 / (n_i3 - n_empty)                  # divide by the files that really contribute
     ratio = np.unique(np.round(osc_w / cls_w, 3)).tolist()
 
     pid = truth.column("pid").to_numpy()
@@ -209,11 +213,12 @@ def scatter_file(ds, k, args, n_groups, tmp, truth_cols):
     event_id = ds["dataset"] * ID_STRIDE + ev
 
     keep = np.flatnonzero(has)
-    if args.max_events_per_file and len(keep) > args.max_events_per_file:
+    cap = ds["cap"]
+    if cap and len(keep) > cap:
         # random cap (own rng, so the subset/group draws above stay the same). The counts above (n_total,
         # n_dropped) were taken BEFORE this cut, which is what keeps the weights correct.
         cap_rng = np.random.default_rng([args.seed, 3, ds["dataset"], k])
-        keep = np.sort(cap_rng.choice(keep, size=args.max_events_per_file, replace=False))
+        keep = np.sort(cap_rng.choice(keep, size=cap, replace=False))
     kept = np.zeros(n, dtype=bool)
     kept[keep] = True
     order = keep[np.argsort(group[keep], kind="stable")]
@@ -389,6 +394,13 @@ def main():
     ap.add_argument("--max-events-per-file", type=int, default=None,
                     help="Keep only a random N events (with pulses) of every source file. For quick tests / small data. "
                          "Counts and weights stay correct. For small runs also give --groups")
+    ap.add_argument("--events-per-dataset", nargs="*", default=[], metavar="NAME=N",
+                    help="Target number of events (all subsets together) per dataset, e.g. noise/888003=100000. "
+                         "Becomes a cap per source file of ceil(N / number of files). "
+                         "Datasets that are not listed use --max-events-per-file.")
+    ap.add_argument("--empty-i3-files", nargs="*", default=[], metavar="DATASET=N",
+                    help="Number of source I3 files that contain 0 events (failed production), per dataset number, "
+                         "e.g. 130000=11. The class weights of that dataset are multiplied by n_i3 / (n_i3 - N).")
     ap.add_argument("--fractions", type=float, nargs=3, default=[0.8, 0.1, 0.1], help="train val test")
     ap.add_argument("--events-per-part", type=int, default=200_000)
     ap.add_argument("--groups", type=int, default=None, help="Number of mixing groups (default: from the data size)")
@@ -397,7 +409,8 @@ def main():
     ap.add_argument("--keep-tmp", action="store_true")
     ap.add_argument("--verify", action="store_true", help="Only check an existing output folder")
     args = ap.parse_args()
-
+    args.empty_i3 = {int(k): int(v) for k, v in (x.split("=") for x in args.empty_i3_files)}
+    
     out = os.path.abspath(args.out)
     if args.verify:
         raise SystemExit(verify(out))
@@ -405,7 +418,25 @@ def main():
         ap.error("--base is required")
 
     datasets = discover(os.path.abspath(args.base), args.pulses, args.datasets)
-    total_rows = sum(pq.ParquetFile(p).metadata.num_rows for ds in datasets for p in ds["files"][args.pulses])
+    targets = {}
+    for item in args.events_per_dataset:
+        name, _, n = item.partition("=")
+        targets[name] = int(n)
+    unknown = set(targets) - {d["name"] for d in datasets}
+    if unknown:
+        raise SystemExit(f"--events-per-dataset: not among the datasets: {sorted(unknown)}")
+    for ds in datasets:
+        n_files = len(ds["files"]["truth"])
+        ds["cap"] = math.ceil(targets[ds["name"]] / n_files) if ds["name"] in targets else args.max_events_per_file
+    def expected_rows(ds):
+        """Pulse rows that will be kept: all rows, scaled by the fraction of events kept after the cap."""
+        rows = sum(pq.ParquetFile(p).metadata.num_rows for p in ds["files"][args.pulses])
+        if not ds["cap"]:
+            return rows
+        n_ev = [pq.ParquetFile(p).metadata.num_rows for p in ds["files"]["truth"]]
+        return rows * sum(min(ds["cap"], n) for n in n_ev) / sum(n_ev)
+
+    total_rows = int(sum(expected_rows(ds) for ds in datasets))
     n_groups = args.groups or max(1, math.ceil(total_rows / args.rows_per_group))
     log(f"{len(datasets)} datasets, {sum(len(d['files']['truth']) for d in datasets)} source files, "
         f"{total_rows:,} pulse rows -> {n_groups} mixing group(s)")
@@ -413,7 +444,8 @@ def main():
     os.makedirs(out, exist_ok=True)
     settings = {"datasets": [d["name"] for d in datasets], "pulses": args.pulses, "seed": args.seed,
                 "fractions": args.fractions, "events_per_part": args.events_per_part, "groups": n_groups,
-                "truth_cols": args.truth_cols, "max_events_per_file": args.max_events_per_file}
+                "truth_cols": args.truth_cols, "max_events_per_file": args.max_events_per_file, "events_per_dataset": targets, 
+                "empty_i3_files": args.empty_i3}
     sp = os.path.join(out, "settings.json")
     if os.path.exists(sp) and json.load(open(sp)) != settings:
         raise SystemExit(f"{sp} exists with different settings: use a new --out folder (or delete the old one)")
