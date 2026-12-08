@@ -210,9 +210,16 @@ def scatter_file(ds, k, args, n_groups, tmp, truth_cols):
     group = rng.integers(0, n_groups, size=n)
 
     extra = {c: truth.column(c).to_numpy().astype(np.float32) for c in truth_cols if c in present}
+    if args.require_l3:
+        if "L3_oscNext_bool" not in extra:
+            raise ValueError(f"{tag}: no L3_oscNext_bool column in the truth file")
+        l3_ok = extra["L3_oscNext_bool"] == 1        # 0 = fails L3, -1 = not filled: both are dropped
+    else:
+        l3_ok = np.ones(n, dtype=bool)
+    ok = has & l3_ok                                  # has pulses AND passes the cut
     event_id = ds["dataset"] * ID_STRIDE + ev
 
-    keep = np.flatnonzero(has)
+    keep = np.flatnonzero(ok)
     cap = ds["cap"]
     if cap and len(keep) > cap:
         # random cap (own rng, so the subset/group draws above stay the same). The counts above (n_total,
@@ -240,11 +247,11 @@ def scatter_file(ds, k, args, n_groups, tmp, truth_cols):
 
     stats = {
         "name": ds["name"], "dataset": ds["dataset"], "label": int(label[0]) if n else None, "n_total": int(n),
-        "n_with_pulses": int(has.sum()), "n_dropped": int((~has).sum()),
+        "n_with_pulses": int(ok.sum()), "n_dropped": int((~ok).sum()),
         "assigned": [int((subset == s).sum()) for s in range(3)],
         "written": [int(((subset == s) & kept).sum()) for s in range(3)],
-        "n_cut_max_events": int(has.sum() - kept.sum()),
-        "sum_class_weight_all": float(cls_w.sum()), "sum_class_weight_dropped": float(cls_w[~has].sum()),
+        "n_cut_max_events": int(ok.sum() - kept.sum()),
+        "sum_class_weight_all": float(cls_w.sum()), "sum_class_weight_dropped": float(cls_w[~ok].sum()),
         "ratio_osc_over_class": ratio, "n_unexpected_pid": n_bad_pid,
     }
     os.makedirs(os.path.dirname(stats_path), exist_ok=True)
@@ -324,7 +331,9 @@ def write_summary(out, tmp):
             d["assigned"][i] += s["assigned"][i]
             d["written"][i] += s["written"][i]
     header = ["dataset", "label5", "n_src_files", "n_i3_files_from_weights", "n_events_total", "n_dropped_no_pulses"] \
-        + [f"assigned_{s}" for s in SUBSETS] + [f"written_{s}" for s in SUBSETS] + ["sum_class_weight_all", "n_cut_max_events"]
+        + [f"assigned_{s}" for s in SUBSETS] + [f"written_{s}" for s in SUBSETS] + ["written_total"] \
+        + ["sum_class_weight_all", "n_cut_max_events"]
+    rows = []
     with open(os.path.join(out, "summary.csv"), "w", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(header)
@@ -335,8 +344,17 @@ def write_summary(out, tmp):
                 log(f"WARNING {name}: osc_weight/class_weight is not constant ({ratios[:5]})")
             if d["bad_pid"]:
                 log(f"WARNING {name}: {d['bad_pid']} events have a pid that does not fit the folder type")
-            w.writerow([name, d["label"], d["n_src_files"], n_i3, d["n_events_total"], d["n_dropped_no_pulses"]]
-                       + d["assigned"] + d["written"] + [d["sum_class_weight_all"], d["n_cut"]])
+            row = [name, d["label"], d["n_src_files"], n_i3, d["n_events_total"], d["n_dropped_no_pulses"]] \
+                + d["assigned"] + d["written"] + [sum(d["written"])] + [d["sum_class_weight_all"], d["n_cut"]]
+            w.writerow(row)
+            rows.append(row)
+    # same table, aligned for reading
+    fmt = lambda v: f"{v:,}" if isinstance(v, int) else (f"{v:.4g}" if isinstance(v, float) else str(v))
+    cells = [header] + [[fmt(v) for v in r] for r in rows]
+    widths = [max(len(r[i]) for r in cells) for i in range(len(header))]
+    with open(os.path.join(out, "summary.txt"), "w") as f:
+        for r in cells:
+            f.write(r[0].ljust(widths[0]) + "  " + "  ".join(v.rjust(wd) for v, wd in zip(r[1:], widths[1:])) + "\n")
     log("summary written: " + os.path.join(out, "summary.csv"))
 
 
@@ -388,7 +406,7 @@ def main():
     ap = argparse.ArgumentParser(description="Prepare the oscNext MC for the PID transformer")
     ap.add_argument("--base", default=None, help="Top folder with genie/, muongun/, noise/")
     ap.add_argument("--out", required=True, help="Output folder")
-    ap.add_argument("--pulses", default="SRTInIcePulses", help="Pulse map folder to use")
+    ap.add_argument("--pulses", default="SplitInIcePulses", help="Pulse map folder to use")
     ap.add_argument("--datasets", nargs="*", default=None, help="Only these, e.g. genie/161293 noise/888003")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--max-events-per-file", type=int, default=None,
@@ -408,6 +426,7 @@ def main():
     ap.add_argument("--truth-cols", nargs="*", default=TRUTH_COLS, help="Extra truth columns to keep in the meta files")
     ap.add_argument("--keep-tmp", action="store_true")
     ap.add_argument("--verify", action="store_true", help="Only check an existing output folder")
+    ap.add_argument("--require-l3", action="store_true", help="keep only events with L3_oscNext_bool == 1")
     args = ap.parse_args()
     args.empty_i3 = {int(k): int(v) for k, v in (x.split("=") for x in args.empty_i3_files)}
     
@@ -445,7 +464,7 @@ def main():
     settings = {"datasets": [d["name"] for d in datasets], "pulses": args.pulses, "seed": args.seed,
                 "fractions": args.fractions, "events_per_part": args.events_per_part, "groups": n_groups,
                 "truth_cols": args.truth_cols, "max_events_per_file": args.max_events_per_file, "events_per_dataset": targets, 
-                "empty_i3_files": args.empty_i3}
+                "empty_i3_files": args.empty_i3, "require_l3": args.require_l3}
     sp = os.path.join(out, "settings.json")
     if os.path.exists(sp) and json.load(open(sp)) != settings:
         raise SystemExit(f"{sp} exists with different settings: use a new --out folder (or delete the old one)")

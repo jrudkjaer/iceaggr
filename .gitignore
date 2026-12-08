@@ -248,3 +248,5 @@ evals/test_656_659/runner*.sh
 
 # Claude Code local settings/skills (skills depend on gitignored paper/)
 .claude/
+logs_julie/
+predictions/
