@@ -1,4 +1,4 @@
-run_name: pid-prepared-small
+run_name: pid-prepared-small-splitinice
 
 model:
   max_pulses_per_dom: 41
@@ -13,7 +13,7 @@ model:
   num_classes: 3
 
 training:
-  epochs: 2
+  epochs: 5
   batch_size: 64
   lr: 1.0e-3
   warmup_steps: 20
@@ -25,7 +25,7 @@ training:
 
 data:
   source: prepared
-  prepared_dir: /groups/icecube/julie/oscNext_prepared/20261202-132525_job1043381
+  prepared_dir: /groups/icecube/julie/oscNext_prepared/20261204-135912_job1127615
   geometry_path: /groups/pheno/inar/icecube_kaggle/sensor_geometry_normalized.csv
   num_workers: 4
 

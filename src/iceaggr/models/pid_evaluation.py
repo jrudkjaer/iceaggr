@@ -133,7 +133,7 @@ def compare_mc_data(mc_logit, mc_class, mc_w, data_logit, data_w,
 
 
 def plot_mc_data_comparison(result: dict, title: str = None, save_path: str = None,
-                            ylim=(1e-5, 1e2), ratio_ylim=(0, 2)):
+                            ylim=(1e-5, 1e2), ratio_ylim=(0, 2), yscale="log"):
     """Figure 32 style plot: stacked MC classes, data points, and a Data/MC ratio panel."""
     bc = result["centers"]
     bw = result["bins"][1] - result["bins"][0]
@@ -152,7 +152,7 @@ def plot_mc_data_comparison(result: dict, title: str = None, save_path: str = No
                     color="gray", alpha=0.35, label="MC stat. unc.")
     ax.errorbar(bc, result["data"], yerr=result["data_err"], fmt="o", ms=3.5, color="black",
                 elinewidth=1, capsize=2, zorder=5, label=f"Data (n={result['n_data']:,})")
-    ax.set_yscale("log")
+    ax.set_yscale(yscale)
     ax.set_ylim(*ylim)
     ax.set_ylabel("Rate [Hz]")
     ax.legend(fontsize=8, loc="upper right")
