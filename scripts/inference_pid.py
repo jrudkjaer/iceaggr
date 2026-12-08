@@ -77,15 +77,27 @@ def main():
     parser = argparse.ArgumentParser(description="PID inference")
     parser.add_argument("--checkpoint", required=True, help="Path to best.pt")
     parser.add_argument("--output", default="predictions/pid_predictions.parquet")
-    parser.add_argument("--split", choices=["train", "val", "test"], default="test",
+    parser.add_argument("--split", choices=["train", "val", "test", "data"], default=None,
                         help="Which dataset from build_datasets to run on")
     parser.add_argument("--geometry", default=None, help="Override the geometry CSV path")
     parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--config", default=None,
+                        help="yaml whose data: keys (and optional split:) override the ones saved in the checkpoint")
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     config = ckpt["config"]          # the settings the model was trained with
+
+    split = args.split
+    if args.config:
+        import yaml
+        with open(args.config) as f:
+            y = yaml.safe_load(f)
+        config["data"].update(y["data"])      # only the given keys are replaced
+        split = split or y.get("split")       # --split on the command line wins
+    split = split or "test"
+
     if args.batch_size:
         config["training"]["batch_size"] = args.batch_size
     if args.geometry:
@@ -106,18 +118,20 @@ def main():
         write_fake_geometry(geometry_path)
     geometry = GeometryLoader(geometry_path)
 
-    if args.split == "test":
+    if split in ("test", "data"):
         from iceaggr.data.prepared_pid_dataset import PreparedPIDDataset
-        dataset = PreparedPIDDataset(config["data"]["prepared_dir"], "test", num_classes=num_classes)
+        dataset = PreparedPIDDataset(config["data"]["prepared_dir"], split, num_classes=num_classes)
     else:
         train_ds, val_ds = build_datasets(config)
-        dataset = train_ds if args.split == "train" else val_ds
+        dataset = train_ds if split == "train" else val_ds
     loader = create_dataloader(dataset, geometry, config, shuffle=False)
-    logger.info(f"Running on the '{args.split}' dataset: {len(dataset):,} events")
+    logger.info(f"Running on the '{split}' dataset: {len(dataset):,} events")
 
     # --- predict and save ---
     use_amp = bool(config["training"].get("use_amp", False)) and device == "cuda"
     event_ids, probs, true = predict(model, loader, device, use_amp)
+    if split == "data":
+        true = None          # real data has no labels
 
     table = predictions_table(event_ids, probs, true, names)
     out_path = Path(args.output)
