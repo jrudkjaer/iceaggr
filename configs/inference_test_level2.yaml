@@ -1,0 +1,4 @@
+# Run a checkpoint on the level-2 MC test split (pass with CONFIG=... to inference_pid_prepared_splittest.sbatch)
+split: test
+data:
+  prepared_dir: /groups/icecube/julie/oscNext_prepared/20261204-135925_job1127622_large_Split_level2
