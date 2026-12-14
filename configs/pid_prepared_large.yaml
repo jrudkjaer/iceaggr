@@ -29,6 +29,11 @@ data:
   geometry_path: /groups/pheno/inar/icecube_kaggle/sensor_geometry_normalized.csv
   num_workers: 4
 
+wandb:
+  enabled: true
+  project: iceaggr
+  tags: [pid]
+
 checkpoint:
   dir: checkpoints
   save_every: 5

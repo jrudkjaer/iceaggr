@@ -6,7 +6,7 @@ Built from the pieces of train_flat.py, but with a classification loss
 (cross-entropy) instead of the angular loss. There are no angles in this file.
 """
 
-import argparse 
+import argparse
 import math
 import time
 from pathlib import Path
@@ -22,6 +22,11 @@ from iceaggr.data.prepared_pid_dataset import PartSampler
 from iceaggr.models import FlatTransformerV2
 from iceaggr.models.pid_metrics import CLASS_NAMES, confusion_matrix, metrics_from_confusion, plot_confusion_matrix
 from iceaggr.utils import get_logger
+
+try:
+    import wandb
+except ImportError:
+    wandb = None
 
 logger = get_logger(__name__)
 
@@ -106,7 +111,7 @@ def create_dataloader(dataset, geometry, config: dict, shuffle: bool) -> DataLoa
         worker_init_fn=_worker_init_fn if num_workers > 0 else None,
     )
 
-def train_epoch(model, loader, optimizer, scheduler, device, epoch, config):
+def train_epoch(model, loader, optimizer, scheduler, device, epoch, config, wandb_run=None):
     """Train for one epoch. Returns (mean training loss, training accuracy)."""
     model.train()
 
@@ -156,6 +161,12 @@ def train_epoch(model, loader, optimizer, scheduler, device, epoch, config):
                 f"acc {correct.item() / n_events:.3f} | "
                 f"{time.time() - start_time:.0f}s"
             )
+            if wandb_run is not None:
+                wandb_run.log({
+                    "train/loss": loss.item(),
+                    "train/acc": correct.item() / n_events,
+                    "train/lr": scheduler.get_last_lr()[0],
+                }, step=(epoch - 1) * n_batches + n_trained)            
 
     return loss_sum.item() / max(n_trained, 1), correct.item() / max(n_events, 1)
 
@@ -222,6 +233,7 @@ def build_datasets(config: dict):
 def main():
     parser = argparse.ArgumentParser(description="Train the PID transformer")
     parser.add_argument("--config", required=True, help="Path to YAML config")
+    parser.add_argument("--no-wandb", action="store_true", help="Disable wandb logging")
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -258,18 +270,48 @@ def main():
     save_every = int(config['checkpoint'].get('save_every', 5))
     logger.info(f"Saving to {run_dir}")
 
+    # --- wandb ---
+    wandb_cfg = config.get('wandb', {})
+    wandb_run = None
+    if wandb_cfg.get('enabled', False) and not args.no_wandb:
+        if wandb is None:
+            logger.warning("wandb not installed, skipping logging")
+        else:
+            try:
+                wandb_run = wandb.init(
+                    project=wandb_cfg.get('project', 'iceaggr'),
+                    name=run_name,
+                    config=config,
+                    tags=wandb_cfg.get('tags', []),
+                )
+                logger.info(f"W&B run: {wandb_run.url}")
+            except Exception as e:
+                logger.warning(f"Failed to init wandb: {e}")
+
     # --- epoch loop ---
     best_loss = float('inf')
     for epoch in range(1, epochs + 1):
         if hasattr(train_loader.sampler, "set_epoch"):
             train_loader.sampler.set_epoch(epoch)
-        train_loss, train_acc = train_epoch(model, train_loader, optimizer, scheduler, device, epoch, config)
+        train_loss, train_acc = train_epoch(model, train_loader, optimizer, scheduler, device, epoch, config, wandb_run)
         val = validate(model, val_loader, device, config)
         lr = scheduler.get_last_lr()[0]
         logger.info(
             f"Epoch {epoch:3d} done | train loss {train_loss:.4f}, acc {train_acc:.3f} | "
             f"val {format_metrics(val)} | LR {lr:.2e}"
         )
+
+        if wandb_run is not None:
+            per_class = val["per_class_accuracy"]
+            names = CLASS_NAMES if len(per_class) == len(CLASS_NAMES) else [str(i) for i in range(len(per_class))]
+            wandb_run.log({
+                "epoch": epoch,
+                "train/epoch_loss": train_loss,
+                "train/epoch_acc": train_acc,
+                "val/loss": val["loss"],
+                "val/accuracy": val["accuracy"],
+                **{f"val/acc_{n}": a for n, a in zip(names, per_class)},
+            }, step=epoch * len(train_loader))
 
         checkpoint = {
             "epoch": epoch,
@@ -295,7 +337,12 @@ def main():
     n_classes = final["confusion_matrix"].shape[0]
     names = CLASS_NAMES if n_classes == len(CLASS_NAMES) else [str(i) for i in range(n_classes)]
     plot_confusion_matrix(final["confusion_matrix"], names, path=str(run_dir / "confusion_matrix.png"))
+    if wandb_run is not None:
+        wandb_run.log({"confusion_matrix": wandb.Image(str(run_dir / "confusion_matrix.png"))})
+        wandb_run.summary["best_val_loss"] = best_loss
     logger.info(f"Done. Results in {run_dir}")
+    if wandb_run is not None:
+        wandb_run.finish()
 
 
 if __name__ == "__main__":

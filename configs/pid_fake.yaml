@@ -30,6 +30,11 @@ data:
   geometry_path: /tmp/fake_geometry.csv
   num_workers: 0
 
+wandb:
+  enabled: true
+  project: iceaggr
+  tags: [pid]
+
 checkpoint:
   dir: checkpoints
   save_every: 5
