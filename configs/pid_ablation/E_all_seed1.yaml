@@ -1,0 +1,40 @@
+run_name: pid-ablation-E_all-seed1
+model:
+  max_pulses_per_dom: 41
+  d_model: 256
+  max_doms: 128
+  num_heads: 8
+  num_layers: 6
+  hidden_dim: 512
+  head_hidden_dim: 128
+  dropout: 0.0
+  input_mode: none
+  num_classes: 3
+training:
+  epochs: 5
+  batch_size: 64
+  lr: 0.001
+  warmup_steps: 20
+  weight_decay: 0.01
+  gradient_clip: 1.0
+  use_amp: true
+  log_every: 100
+  seed: 1
+data:
+  source: prepared
+  prepared_dir: /groups/icecube/julie/oscNext_prepared_new/small_Split_level2_with139008_extracols
+  geometry_path: /groups/pheno/inar/icecube_kaggle/sensor_geometry_normalized.csv
+  extra_columns:
+  - width
+  - awtd
+  - rde
+  num_workers: 4
+wandb:
+  enabled: true
+  project: iceaggr
+  tags:
+  - pid
+  - ablation
+checkpoint:
+  dir: checkpoints
+  save_every: 5
