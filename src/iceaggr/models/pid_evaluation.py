@@ -149,7 +149,7 @@ def plot_mc_data_comparison(result: dict, title: str = None, save_path: str = No
                label=f"{LABELS[k]} (s={result['scale_factors'][k]:.2f})")
         bottom += h
     ax.fill_between(bc, np.maximum(tot - err, 1e-10), tot + err,
-                    color="gray", alpha=0.35, label="MC stat. unc.")
+                    color="gray", alpha=0.35, label=f"MC stat. unc. (n={result['n_mc']:,})")
     ax.errorbar(bc, result["data"], yerr=result["data_err"], fmt="o", ms=3.5, color="black",
                 elinewidth=1, capsize=2, zorder=5, label=f"Data (n={result['n_data']:,})")
     ax.set_yscale(yscale)

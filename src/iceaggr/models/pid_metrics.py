@@ -45,7 +45,7 @@ def plot_confusion_matrix(cm, class_names, normalize=True, path=None):
 
     for i in range(shown.shape[0]):
         for j in range(shown.shape[1]):
-            text = f"{shown[i, j]:.2f}" if normalize else f"{int(cm[i, j])}"
+            text = f"{shown[i, j]:.4f}" if normalize else f"{int(cm[i, j])}"
             ax.text(j, i, text, ha="center", va="center",
                     color="white" if shown[i, j] > 0.5 else "black")
 
