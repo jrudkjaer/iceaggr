@@ -4,6 +4,7 @@ Prepare the oscNext MC for the PID transformer: convert, mix, split and write tr
 
 Reads   <base>/<genie|muongun|noise>/<dataset>/merged/{truth,retro,<pulse map>}/*.parquet
 Writes  <out>/{train,val,test}/part-NNNNNN.parquet        pulses: time, charge, sensor_id, auxiliary
+                                                          + the --extra-pulse-cols under their raw names
         <out>/{train,val,test}_meta/part-NNNNNN.parquet   one row per event (index into the pulses, label, weights)
         <out>/geometry.csv                                sensor_id,x,y,z (positions divided by 500)
         <out>/summary.csv                                 counts and weight bookkeeping per dataset
@@ -25,6 +26,12 @@ Events without pulses are dropped from the output but counted (they still count 
 n_dropped_no_pulses are still counted on the whole file, so  (n_events_total - n_dropped) / n_events_used
 stays the correct weight factor.
 
+Extra pulse columns: by default ALL usable raw columns (iceaggr.data.pulse_columns.ALL_EXTRA_COLUMNS) are stored
+as well, in compact dtypes, so one prepared folder serves every choice of data.extra_columns in the training config.
+--extra-pulse-cols width awtd   stores only those; --extra-pulse-cols (nothing after it) stores none = the old output.
+Cost of storing all of them: ~11 -> ~26 bytes per pulse in memory; on disk much less (flags and constants compress
+to almost nothing).
+
 Usage:
   python prepare_pid_data.py --base /groups/icecube/julie/oscNext_datasets_new --out /path/to/prepared
   python prepare_pid_data.py --out /path/to/prepared --verify          (checks an existing output)
@@ -43,6 +50,8 @@ import time
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+from iceaggr.data.pulse_columns import ALL_EXTRA_COLUMNS, check_extra_columns, to_store_dtype
 
 KINDS = ("genie", "muongun", "noise")
 SUBSETS = ("train", "val", "test")
@@ -153,7 +162,8 @@ def scatter_file(ds, k, args, n_groups, tmp, truth_cols):
     cols = ["event_no", "pid"] + [c for c in truth_cols if c in present]
     truth = pq.read_table(truth_path, columns=cols)
     retro = pq.read_table(retro_path, columns=["event_no", "osc_weight", "class_weight"])
-    pul = pq.read_table(pulse_path, columns=PULSE_COLS)
+    extra_cols = args.extra_pulse_cols
+    pul = pq.read_table(pulse_path, columns=PULSE_COLS + list(extra_cols))
 
     ev = truth.column("event_no").to_numpy()
     n = len(ev)
@@ -202,10 +212,13 @@ def scatter_file(ds, k, args, n_groups, tmp, truth_cols):
     charge = pul.column("charge").to_numpy().astype(np.float32)
     sensor = sensor_ids(pul.column("string").to_numpy(), pul.column("dom_number").to_numpy()).astype(np.int16)
     aux = (np.nan_to_num(pul.column("hlc").to_numpy()) == 0).astype(np.int8)   # 1 = not a hard-local-coincidence hit
+    extra_p = {c: to_store_dtype(c, pul.column(c).to_numpy(zero_copy_only=False)) for c in extra_cols}
+    del pul
 
     # random subset and group for EVERY event (also for the dropped ones, so the counts are complete)
     rng = np.random.default_rng([args.seed, 1, ds["dataset"], k])
-    fractions = np.array(args.fractions, dtype=float) / np.sum(args.fractions)
+    fr = args.fractions_for.get(ds["name"], args.fractions)
+    fractions = np.array(fr, dtype=float) / np.sum(fr)
     subset = rng.choice(len(SUBSETS), size=n, p=fractions).astype(np.int8)
     group = rng.integers(0, n_groups, size=n)
 
@@ -237,7 +250,8 @@ def scatter_file(ds, k, args, n_groups, tmp, truth_cols):
         idx = gather_rows(start[sel], length[sel])
         gdir = os.path.join(tmp, f"g{g:04d}")
         os.makedirs(gdir, exist_ok=True)
-        pq.write_table(pa.table({"time": time_[idx], "charge": charge[idx], "sensor_id": sensor[idx], "auxiliary": aux[idx]}),
+        pq.write_table(pa.table({"time": time_[idx], "charge": charge[idx], "sensor_id": sensor[idx], "auxiliary": aux[idx],
+                                 **{c: v[idx] for c, v in extra_p.items()}}),
                        os.path.join(gdir, tag + "_pulses.parquet"), compression="zstd")
         meta = {"event_id": event_id[sel], "event_no": ev[sel], "dataset": np.full(len(sel), ds["dataset"], dtype=np.int32),
                 "label": label[sel], "pid": pid[sel].astype(np.int16), "subset": subset[sel],
@@ -274,6 +288,8 @@ def gather_group(g, args, tmp, out, truth_cols):
     m = {c: meta.column(c).to_numpy() for c in meta.column_names}
     time_, charge = pulses.column("time").to_numpy(), pulses.column("charge").to_numpy()
     sensor, aux = pulses.column("sensor_id").to_numpy(), pulses.column("auxiliary").to_numpy()
+    extra_p = {c: pulses.column(c).to_numpy() for c in args.extra_pulse_cols}
+    del pulses
 
     lengths = m["n_pulses"]
     ev_start = np.cumsum(lengths) - lengths                  # start of each event in the concatenated pulses
@@ -300,7 +316,8 @@ def gather_group(g, args, tmp, out, truth_cols):
             name = f"part-{batch_id:06d}.parquet"
             os.makedirs(os.path.join(out, sname), exist_ok=True)
             os.makedirs(os.path.join(out, sname + "_meta"), exist_ok=True)
-            pq.write_table(pa.table({"time": time_[idx], "charge": charge[idx], "sensor_id": sensor[idx], "auxiliary": aux[idx]}),
+            pq.write_table(pa.table({"time": time_[idx], "charge": charge[idx], "sensor_id": sensor[idx], "auxiliary": aux[idx],
+                                     **{c: v[idx] for c, v in extra_p.items()}}),
                            os.path.join(out, sname, name), compression="zstd")
             cols = {"event_id": m["event_id"][chunk], "batch_id": np.full(len(chunk), batch_id, dtype=np.int32),
                     "first_pulse_index": first, "last_pulse_index": first + ln - 1, "label": m["label"][chunk],
@@ -420,15 +437,24 @@ def main():
                     help="Number of source I3 files that contain 0 events (failed production), per dataset number, "
                          "e.g. 130000=11. The class weights of that dataset are multiplied by n_i3 / (n_i3 - N).")
     ap.add_argument("--fractions", type=float, nargs=3, default=[0.8, 0.1, 0.1], help="train val test")
+    ap.add_argument("--fractions-for", nargs="*", default=[], metavar="NAME=TRAIN,VAL,TEST",
+                    help="Own train/val/test fractions for some datasets, e.g. muongun/139008=0.9,0.1,0 "
+                         "(none in test). All other datasets use --fractions.")
     ap.add_argument("--events-per-part", type=int, default=200_000)
     ap.add_argument("--groups", type=int, default=None, help="Number of mixing groups (default: from the data size)")
     ap.add_argument("--rows-per-group", type=int, default=40_000_000, help="Pulse rows per group when --groups is not given")
     ap.add_argument("--truth-cols", nargs="*", default=TRUTH_COLS, help="Extra truth columns to keep in the meta files")
+    ap.add_argument("--extra-pulse-cols", nargs="*", default=list(ALL_EXTRA_COLUMNS),
+                    help="Raw pulse columns to store besides time, charge, sensor_id, auxiliary (default: all usable ones: "
+                         + " ".join(ALL_EXTRA_COLUMNS) + "). Give the option with nothing after it to store none.")
     ap.add_argument("--keep-tmp", action="store_true")
     ap.add_argument("--verify", action="store_true", help="Only check an existing output folder")
     ap.add_argument("--require-l3", action="store_true", help="keep only events with L3_oscNext_bool == 1")
     args = ap.parse_args()
+    args.extra_pulse_cols = list(check_extra_columns(args.extra_pulse_cols))
     args.empty_i3 = {int(k): int(v) for k, v in (x.split("=") for x in args.empty_i3_files)}
+    args.fractions_for = {name: [float(x) for x in v.split(",")]
+                          for name, _, v in (s.partition("=") for s in args.fractions_for)}
     
     out = os.path.abspath(args.out)
     if args.verify:
@@ -442,6 +468,9 @@ def main():
         name, _, n = item.partition("=")
         targets[name] = int(n)
     unknown = set(targets) - {d["name"] for d in datasets}
+    bad = set(args.fractions_for) - {d["name"] for d in datasets}
+    if bad:
+        raise SystemExit(f"--fractions-for: not among the datasets: {sorted(bad)}")
     if unknown:
         raise SystemExit(f"--events-per-dataset: not among the datasets: {sorted(unknown)}")
     for ds in datasets:
@@ -464,7 +493,8 @@ def main():
     settings = {"datasets": [d["name"] for d in datasets], "pulses": args.pulses, "seed": args.seed,
                 "fractions": args.fractions, "events_per_part": args.events_per_part, "groups": n_groups,
                 "truth_cols": args.truth_cols, "max_events_per_file": args.max_events_per_file, "events_per_dataset": targets, 
-                "empty_i3_files": args.empty_i3, "require_l3": args.require_l3}
+                "empty_i3_files": args.empty_i3, "require_l3": args.require_l3, "fractions_for": args.fractions_for,
+                "extra_pulse_cols": args.extra_pulse_cols}
     sp = os.path.join(out, "settings.json")
     if os.path.exists(sp) and json.load(open(sp)) != settings:
         raise SystemExit(f"{sp} exists with different settings: use a new --out folder (or delete the old one)")
