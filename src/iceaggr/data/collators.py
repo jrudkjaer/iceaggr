@@ -8,9 +8,11 @@ This module provides different batching strategies:
 - make_collate_flat: Factory for flat transformer collators with geometry lookup
 """
 
-from typing import Callable, Dict, List, TYPE_CHECKING
+from typing import Callable, Dict, List, Sequence, TYPE_CHECKING
 
 import torch
+
+from .pulse_columns import EXTRA_COLUMNS, STANDARD_COLUMNS, flat_input_dim, split_by_scope
 
 if TYPE_CHECKING:
     from .geometry import GeometryLoader
@@ -400,6 +402,7 @@ def make_collate_flat(
     max_doms: int = 128,
     order_doms_by_time: bool = False,
     fast_collate: bool = False,
+    extra_columns: Sequence[str] = (),
 ) -> Callable[[List[Dict[str, torch.Tensor]]], Dict[str, torch.Tensor]]:
     """
     Single-pass collator for the flat transformer model.
@@ -432,6 +435,12 @@ def make_collate_flat(
             deterministic selection (see earliest_dom_keep_mask). Neither is
             byte-identical to the default (bf16 rounding; a reproducible sensor_id
             tie-break vs topk's arbitrary one), so it must be validated before use.
+        extra_columns: names of extra pulse columns (see iceaggr.data.pulse_columns), in the order the
+            dataset puts them after the 4 standard columns (pulse_features[:, 4:]). Default () = the
+            original 4-column behaviour, byte-identical. Each is normalised here. Pulse-scope columns are
+            added to every pulse slot (after t, q, a); DOM-scope columns are added once, at the end of
+            the DOM vector (taken from the DOM's first pulse; they are constant within a DOM):
+            [x, y, z, n, t1, q1, a1, e1.., ..., tK, qK, aK, eK.., dom_extras..]
 
     Returns:
         Collate function producing a dict with:
@@ -449,7 +458,13 @@ def make_collate_flat(
         >>> batch['dom_vectors'].shape  # (32, 128, 256)
     """
     K = max_pulses_per_dom
-    input_dim = 4 + 3 * K  # [x, y, z, log_n_pulses, t1, q1, a1, ..., tK, qK, aK]
+    extra_columns = tuple(extra_columns or ())
+    pulse_extra, dom_extra = split_by_scope(extra_columns)
+    col_index = {c: len(STANDARD_COLUMNS) + i for i, c in enumerate(extra_columns)}   # column in pulse_features
+    n_features = len(STANDARD_COLUMNS) + len(pulse_extra) + len(dom_extra)
+    F = 3 + len(pulse_extra)                    # values per pulse slot
+    # [x, y, z, log_n_pulses, t1, q1, a1, (pulse extras), ..., tK, qK, aK, (pulse extras), (DOM extras)]
+    input_dim = flat_input_dim(K, extra_columns)
 
     def collate_fn(batch: List[Dict[str, torch.Tensor]]) -> Dict[str, torch.Tensor]:
         batch_size = len(batch)
@@ -459,8 +474,14 @@ def make_collate_flat(
         event_lengths = torch.tensor(
             [pf.shape[0] for pf in pulse_features_list], dtype=torch.long
         )
-        all_features = torch.cat(pulse_features_list, dim=0)  # (N, 4)
+        all_features = torch.cat(pulse_features_list, dim=0)  # (N, 4 + n_extra)
         total_pulses = all_features.shape[0]
+        if all_features.shape[1] != n_features:
+            raise ValueError(
+                f"pulse_features has {all_features.shape[1]} columns, the collator expects {n_features} "
+                f"(4 standard + extra_columns={list(extra_columns)}): dataset and collator were built with "
+                f"different extra columns"
+            )
 
         sensor_ids = all_features[:, 2].long()
         pulse_event_idx = torch.repeat_interleave(
@@ -500,11 +521,15 @@ def make_collate_flat(
         charge_norm = torch.log10(kept_features[:, 1].clamp(min=1e-6)) / 3.0
         aux_norm = kept_features[:, 3] - 0.5
 
-        # Scatter into (total_doms, K, 3)
-        pulse_tensor = torch.zeros(total_doms, K, 3, dtype=all_features.dtype)
+        # Scatter into (total_doms, K, F)   F = 3 (t, q, a) + pulse-scope extra columns
+        pulse_tensor = torch.zeros(total_doms, K, F, dtype=all_features.dtype)
         pulse_tensor[kept_dom_idx, kept_pulse_idx, 0] = time_norm
         pulse_tensor[kept_dom_idx, kept_pulse_idx, 1] = charge_norm
         pulse_tensor[kept_dom_idx, kept_pulse_idx, 2] = aux_norm
+        for j, c in enumerate(pulse_extra):
+            pulse_tensor[kept_dom_idx, kept_pulse_idx, 3 + j] = (
+                EXTRA_COLUMNS[c].normalise(kept_features[:, col_index[c]])
+            )
 
         # --- 5. Build full DOM vectors with geometry ---
         dom_sensor_ids = unique_keys % MAX_SENSOR_ID
@@ -512,15 +537,25 @@ def make_collate_flat(
 
         n_pulses_norm = (torch.log1p(dom_counts.float()) / 3.0 - 1.0).unsqueeze(1)
 
-        # [x, y, z, n_pulses, pulse_flat] → (total_doms, input_dim)
+        # DOM-scope extra columns: one value per DOM, from its first pulse (constant within a DOM)
+        first_pulse_mask = pulse_idx_in_dom == 0
+        dom_extra_tensor = torch.zeros(total_doms, len(dom_extra), dtype=all_features.dtype)
+        if dom_extra:
+            first_dom_idx = inverse_idx[first_pulse_mask]
+            for j, c in enumerate(dom_extra):
+                dom_extra_tensor[first_dom_idx, j] = (
+                    EXTRA_COLUMNS[c].normalise(all_features[first_pulse_mask, col_index[c]])
+                )
+
+        # [x, y, z, n_pulses, pulse_flat, dom_extras] → (total_doms, input_dim)
         dom_vectors = torch.cat([
             dom_positions,                                  # (D, 3)
             n_pulses_norm,                                  # (D, 1)
-            pulse_tensor.reshape(total_doms, K * 3),        # (D, K*3)
+            pulse_tensor.reshape(total_doms, K * F),        # (D, K*F)
+            dom_extra_tensor,                               # (D, n_dom_extra), empty by default
         ], dim=1)
 
         # --- 6. DOM min_time for subsampling (cheap: just first pulse per DOM) ---
-        first_pulse_mask = pulse_idx_in_dom == 0
         dom_min_time = torch.zeros(total_doms, dtype=all_features.dtype)
         dom_min_time[inverse_idx[first_pulse_mask]] = all_features[first_pulse_mask, 0]
 

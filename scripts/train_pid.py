@@ -18,6 +18,7 @@ import yaml
 from torch.utils.data import DataLoader
 
 from iceaggr.data import GeometryLoader, make_collate_flat
+from iceaggr.data.pulse_columns import check_extra_columns, flat_input_dim
 from iceaggr.data.prepared_pid_dataset import PartSampler
 from iceaggr.models import FlatTransformerV2
 from iceaggr.models.pid_metrics import CLASS_NAMES, confusion_matrix, metrics_from_confusion, plot_confusion_matrix
@@ -37,11 +38,18 @@ def load_config(config_path: str) -> dict:
         return yaml.safe_load(f)
 
 
+def extra_columns_of(config: dict) -> tuple:
+    """data.extra_columns from the config (empty = the 4 standard columns only), validated."""
+    return check_extra_columns(config.get('data', {}).get('extra_columns') or ())
+
+
 def create_model(config: dict, device: str) -> nn.Module:
     """Build FlatTransformerV2 with the PID head from config['model']."""
     m = config['model']
+    extra = extra_columns_of(config)
     model_config = {
         "max_pulses_per_dom": m['max_pulses_per_dom'],
+        "input_dim": flat_input_dim(m['max_pulses_per_dom'], extra),
         "d_model": m['d_model'],
         "max_doms": m['max_doms'],
         "num_heads": m['num_heads'],
@@ -56,7 +64,8 @@ def create_model(config: dict, device: str) -> nn.Module:
     model = FlatTransformerV2(model_config).to(device)
 
     n_params = sum(p.numel() for p in model.parameters())
-    logger.info(f"PID model: {n_params:,} parameters, {model_config['num_classes']} classes")
+    logger.info(f"PID model: {n_params:,} parameters, {model_config['num_classes']} classes, "
+                f"input_dim {model_config['input_dim']} (extra columns: {list(extra) or 'none'})")
     return model
 
 
@@ -92,6 +101,7 @@ def create_dataloader(dataset, geometry, config: dict, shuffle: bool) -> DataLoa
         geometry,
         max_pulses_per_dom=config['model']['max_pulses_per_dom'],
         max_doms=config['model']['max_doms'],
+        extra_columns=extra_columns_of(config),
     )
     num_workers = int(config['data'].get('num_workers', 0))
 
@@ -213,6 +223,8 @@ def build_datasets(config: dict):
     """Return (train_dataset, val_dataset). The real dataset will be plugged in here."""
     source = config['data'].get('source', 'fake')
     if source == 'fake':
+        if extra_columns_of(config):
+            raise ValueError("data.extra_columns needs data.source: prepared (the fake data has only the 4 standard columns)")
         from fake_pid_data import FakePIDDataset
         seed = int(config['training'].get('seed', 0))
         train_ds = FakePIDDataset(n_events=int(config['data'].get('train_events', 2048)), seed=seed)
@@ -222,8 +234,9 @@ def build_datasets(config: dict):
         from iceaggr.data.prepared_pid_dataset import PreparedPIDDataset
         prepared_dir = config['data']['prepared_dir']
         n_cls = int(config['model'].get('num_classes', 3))
-        train_ds = PreparedPIDDataset(prepared_dir, 'train', num_classes=n_cls)
-        val_ds = PreparedPIDDataset(prepared_dir, 'val', num_classes=n_cls)
+        extra = extra_columns_of(config)
+        train_ds = PreparedPIDDataset(prepared_dir, 'train', num_classes=n_cls, extra_columns=extra)
+        val_ds = PreparedPIDDataset(prepared_dir, 'val', num_classes=n_cls, extra_columns=extra)
         return train_ds, val_ds
     raise NotImplementedError(
         f"data.source = '{source}': the real dataset is not written yet. Use 'fake' for now."

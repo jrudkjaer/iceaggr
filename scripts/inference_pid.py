@@ -9,6 +9,9 @@ Example:
 Output columns: event_id, pid_<class>_pred (one per class), pred_class and, when the
 dataset has labels, true_class. With labels it also prints the accuracy and saves a
 confusion-matrix plot next to the output file.
+
+The predictions are written piece by piece (every WRITE_EVERY batches) to <output>.partial,
+which is renamed to <output> when everything is done.
 """
 
 import argparse
@@ -16,6 +19,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import torch
 
 from iceaggr.data import GeometryLoader
@@ -26,9 +31,11 @@ from iceaggr.models.pid_metrics import (
     plot_confusion_matrix,
 )
 from iceaggr.utils import get_logger
-from train_pid import build_datasets, create_dataloader, create_model
+from train_pid import build_datasets, create_dataloader, create_model, extra_columns_of
 
 logger = get_logger(__name__)
+
+WRITE_EVERY = 1000      # batches kept in memory before they are written to the output file
 
 
 def class_names(num_classes: int) -> list:
@@ -51,11 +58,15 @@ def predictions_table(event_ids, probs, true_classes, names) -> pd.DataFrame:
 
 @torch.no_grad()
 def predict(model, loader, device, use_amp):
-    """Run the model over the loader. Returns (event_ids, probs, true_classes or None)."""
+    """Run the model over the loader. Yields (event_ids, probs, true_classes or None) every WRITE_EVERY batches."""
     device_type = "cuda" if "cuda" in str(device) else "cpu"
     all_ids, all_probs, all_true = [], [], []
 
-    for batch in loader:
+    def collected():
+        true = torch.cat(all_true).numpy() if all_true else None
+        return torch.cat(all_ids).numpy(), torch.cat(all_probs).numpy(), true
+
+    for i, batch in enumerate(loader, start=1):
         dom_vectors = batch["dom_vectors"].to(device, non_blocking=True)
         padding_mask = batch["padding_mask"].to(device, non_blocking=True)
 
@@ -67,10 +78,12 @@ def predict(model, loader, device, use_amp):
         if "targets" in batch:
             all_true.append(batch["targets"])
 
-    event_ids = torch.cat(all_ids).numpy()
-    probs = torch.cat(all_probs).numpy()
-    true = torch.cat(all_true).numpy() if all_true else None
-    return event_ids, probs, true
+        if i % WRITE_EVERY == 0:
+            yield collected()
+            all_ids, all_probs, all_true = [], [], []      # let go of what was written
+
+    if all_ids:
+        yield collected()
 
 
 def main():
@@ -90,12 +103,17 @@ def main():
     config = ckpt["config"]          # the settings the model was trained with
 
     split = args.split
+    trained_extra = extra_columns_of(config)   # the model only works with the columns it was trained on
     if args.config:
         import yaml
         with open(args.config) as f:
             y = yaml.safe_load(f)
         config["data"].update(y["data"])      # only the given keys are replaced
         split = split or y.get("split")       # --split on the command line wins
+        if "extra_columns" in y["data"] and extra_columns_of(config) != trained_extra:
+            raise SystemExit(f"--config sets data.extra_columns={extra_columns_of(config)}, but the checkpoint was "
+                             f"trained with {list(trained_extra)}: remove extra_columns from {args.config}")
+        config["data"]["extra_columns"] = list(trained_extra)
     split = split or "test"
 
     if args.batch_size:
@@ -120,7 +138,8 @@ def main():
 
     if split in ("test", "data"):
         from iceaggr.data.prepared_pid_dataset import PreparedPIDDataset
-        dataset = PreparedPIDDataset(config["data"]["prepared_dir"], split, num_classes=num_classes)
+        dataset = PreparedPIDDataset(config["data"]["prepared_dir"], split, num_classes=num_classes,
+                                     extra_columns=trained_extra)
     else:
         train_ds, val_ds = build_datasets(config)
         dataset = train_ds if split == "train" else val_ds
@@ -129,22 +148,37 @@ def main():
 
     # --- predict and save ---
     use_amp = bool(config["training"].get("use_amp", False)) and device == "cuda"
-    event_ids, probs, true = predict(model, loader, device, use_amp)
-    if split == "data":
-        true = None          # real data has no labels
-
-    table = predictions_table(event_ids, probs, true, names)
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if out_path.suffix == ".csv":
-        table.to_csv(out_path, index=False)
-    else:
-        table.to_parquet(out_path, index=False)
-    logger.info(f"Wrote {len(table):,} events to {out_path}")
+    tmp_path = out_path.with_name(out_path.name + ".partial")
+    is_csv = out_path.suffix == ".csv"
+    writer, n_written, cm = None, 0, None
+
+    for event_ids, probs, true in predict(model, loader, device, use_amp):
+        if split == "data":
+            true = None          # real data has no labels
+        table = predictions_table(event_ids, probs, true, names)
+        if is_csv:
+            table.to_csv(tmp_path, index=False, mode="a" if n_written else "w", header=n_written == 0)
+        else:
+            piece = pa.Table.from_pandas(table, preserve_index=False)
+            if writer is None:
+                writer = pq.ParquetWriter(tmp_path, piece.schema)
+            writer.write_table(piece)
+        n_written += len(table)
+        if true is not None:
+            piece_cm = confusion_matrix(torch.from_numpy(probs), torch.from_numpy(true), num_classes)
+            cm = piece_cm if cm is None else cm + piece_cm
+
+    if writer is not None:
+        writer.close()
+    if n_written != len(dataset):
+        raise RuntimeError(f"wrote {n_written:,} events but the dataset has {len(dataset):,}")
+    tmp_path.replace(out_path)
+    logger.info(f"Wrote {n_written:,} events to {out_path}")
 
     # --- with labels: accuracy and confusion matrix ---
-    if true is not None:
-        cm = confusion_matrix(torch.from_numpy(probs), torch.from_numpy(true), num_classes)
+    if cm is not None:
         m = metrics_from_confusion(cm)
         per = ", ".join(f"{n} {a:.3f}" for n, a in zip(names, m["per_class_accuracy"]))
         logger.info(f"Accuracy {m['accuracy']:.3f} | per class: {per}")
