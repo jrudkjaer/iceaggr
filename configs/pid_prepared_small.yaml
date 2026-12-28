@@ -1,11 +1,11 @@
-run_name: pid-prepared-small-splitinice
+run_name: pid-prepared-small-splitinice-with139008-NOTextracols
 
 model:
   max_pulses_per_dom: 41
   d_model: 256
   max_doms: 128
   num_heads: 8
-  num_layers: 2
+  num_layers: 6
   hidden_dim: 512
   head_hidden_dim: 128
   dropout: 0.0
@@ -25,8 +25,35 @@ training:
 
 data:
   source: prepared
-  prepared_dir: /groups/icecube/julie/oscNext_prepared/20261204-135912_job1127615
+  prepared_dir: /groups/icecube/julie/oscNext_prepared_new/small_Split_level2_with139008_extracols
   geometry_path: /groups/pheno/inar/icecube_kaggle/sensor_geometry_normalized.csv
+  # Pulse columns given to the model. Always used (the "standard" 4): time, charge, sensor_id, auxiliary.
+  # extra_columns adds more, in this order. [] = the standard 4 only (same model as before).
+  # The prepared_dir must contain them: prepare_pid_data.py / prepare_data_burnsample*.py store all usable ones by
+  # default (folders prepared before 2026-12-22 have none: prepare again). Normalisation and the full notes are in
+  # src/iceaggr/data/pulse_columns.py. Input size per DOM = 4 + K * (3 + n_pulse_extras) + n_dom_extras
+  # (K = max_pulses_per_dom = 41: no extras 127, width + awtd 209, all 10 usable columns 217; input_mode none needs
+  # input size <= d_model = 256, so every combination fits).
+  #
+  # Usable (name: per pulse / per DOM, what it is, notes):
+  #   width            pulse  pulse width [ns], log2 scaled, clamped to 1..8. MC/DATA DIFFER: early burn-sample
+  #                           data has SLC width 16 (-> clamped to 8) and ~3 % non-integer widths MC never has.
+  #   awtd             pulse  1 = pulse from the ATWD digitiser (HLC hits only). Consistent MC/data.
+  #   rde              DOM    relative DOM efficiency 1.0 / 1.35 (high-QE DeepCore DOMs). Consistent MC/data.
+  #   is_saturated_dom DOM    -1 not filled / 0 / 1. Filled almost only in genie (0.4 %), not in muongun, noise
+  #                           or data (0.01 %): identifies the sample, not the physics. NOT recommended.
+  #   is_errata_dom    DOM    -1 not filled / 0 / 1. NEVER filled in noise MC (genie 8.8 %, muongun 0.9 %,
+  #                           data 2 %): the model learns "filled = not noise". NOT recommended.
+  #   is_bright_dom    DOM    always -1 in MC and data: no information.
+  #   is_bad_dom       DOM    always -1 in MC and data: no information.
+  #   pmt_area         DOM    always 0.0444: no information.
+  #   dom_type         DOM    always 20: no information.
+  #   pmt_number       DOM    always 0: no information.
+  # Not usable: event_no (identifier); dom_time, charge, hlc (already the standard columns); string, dom_number
+  # (in sensor_id); dom_x, dom_y, dom_z (already in every DOM vector); event_time (MC uses fixed dates, data the
+  # real ones: it would identify the sample).
+  extra_columns: []
+  #extra_columns: [width, awtd, rde]
   num_workers: 4
 
 wandb:
